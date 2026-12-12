@@ -50,6 +50,7 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 use wezterm_font::FontConfiguration;
 use wezterm_input_types::{
     is_ascii_control, IntegratedTitleButtonStyle, KeyboardLedStatus, DEFAULT_SCROLL_LINES_PER_TICK,
@@ -433,6 +434,14 @@ fn set_window_position(window: *mut Object, coords: ScreenPoint) {
 }
 
 impl Window {
+    pub fn invalidate_pane_output(&self) {
+        let window_id = self.id;
+        promise::spawn::spawn_into_main_thread(async move {
+            request_display(window_id, None);
+        })
+        .detach();
+    }
+
     pub async fn new_window<F>(
         _class_name: &str,
         name: &str,
@@ -489,8 +498,7 @@ impl Window {
                 window_id,
                 window: None,
                 screen_changed: false,
-                paint_throttled: false,
-                invalidated: true,
+                repaint: Repaint::default(),
                 gl_context_pair: None,
                 text_cursor_position: Rect::new(Point::new(0, 0), Size::new(0, 0)),
                 tracking_rect_tag: 0,
@@ -1285,9 +1293,6 @@ impl WindowInner {
     fn invalidate(&mut self) {
         unsafe {
             let () = msg_send![*self.view, setNeedsDisplay: YES];
-            if let Some(window_view) = WindowView::get_this(&**self.view) {
-                window_view.inner.borrow_mut().invalidated = true;
-            }
         }
     }
     fn set_title(&mut self, title: &str) {
@@ -1589,14 +1594,139 @@ struct DeadKeyState {
     dead_state: u32,
 }
 
+#[derive(Default)]
+struct Repaint {
+    deadline: Option<Instant>,
+    // A pending wake represents all draw requests deferred since the last paint.
+    wake: Option<Instant>,
+    pane_output: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Draw {
+    Paint,
+    Wait(Instant),
+    Coalesced,
+}
+
+impl Repaint {
+    fn draw(&mut self, now: Instant, fps: u64) -> Draw {
+        if let Some(deadline) = self.deadline.filter(|&d| now < d) {
+            if self.wake == Some(deadline) {
+                return Draw::Coalesced;
+            }
+            self.wake = Some(deadline);
+            return Draw::Wait(deadline);
+        }
+        self.wake = None;
+        self.pane_output = false;
+        self.deadline = Some(now + Duration::from_secs_f64(1.0 / fps.max(1) as f64));
+        Draw::Paint
+    }
+
+    fn resume(&mut self, deadline: Instant) -> bool {
+        if self.wake != Some(deadline) {
+            return false;
+        }
+        self.wake = None;
+        true
+    }
+}
+
+// Called on the main thread for PaneOutput or a deferred AppKit draw.
+fn request_display(window_id: usize, wake: Option<Instant>) {
+    // A nested run loop can run this task during event dispatch. Retry the
+    // same request so a pending timer never loses its wake.
+    let retry = || {
+        promise::spawn::spawn_into_main_thread(async move {
+            async_io::Timer::after(Duration::from_millis(1)).await;
+            request_display(window_id, wake);
+        })
+        .detach();
+    };
+    let Some(handle) = Connection::get().and_then(|conn| conn.window_by_id(window_id)) else {
+        return;
+    };
+    let (view, window) = {
+        let Ok(inner) = handle.try_borrow() else {
+            return retry();
+        };
+        (inner.view.clone(), inner.window.clone())
+    };
+    let Some(this) = WindowView::get_this(unsafe { &**view }) else {
+        return;
+    };
+    let immediate = {
+        let Ok(mut inner) = this.inner.try_borrow_mut() else {
+            return retry();
+        };
+        if let Some(deadline) = wake {
+            if !inner.repaint.resume(deadline) {
+                return;
+            }
+        } else {
+            inner.repaint.pane_output = true;
+            if inner.repaint.wake.is_some() {
+                return;
+            }
+        }
+        inner.repaint.pane_output && !inner.live_resizing && !inner.screen_changed
+    };
+
+    // OpenGL and Metal render to their own drawables. Schedule it here without also
+    // dirtying the AppKit layer, which would request a second frame.
+    if immediate
+        && unsafe {
+            let key: BOOL = msg_send![*window, isKeyWindow];
+            let visible: BOOL = msg_send![*window, isVisible];
+            let hidden: BOOL = msg_send![*view, isHiddenOrHasHiddenAncestor];
+            let occlusion: NSUInteger = msg_send![*window, occlusionState];
+            const VISIBLE: NSUInteger = 1 << 1; // NSWindowOcclusionStateVisible
+            key == YES && visible == YES && hidden == NO && occlusion & VISIBLE != 0
+        }
+    {
+        if let Some(this) = WindowView::get_this(unsafe { &**view }) {
+            let state = Rc::clone(&this.inner);
+            if let Ok(mut inner) = state.try_borrow_mut() {
+                if !inner.live_resizing && !inner.screen_changed && inner.repaint.pane_output {
+                    inner.paint_or_defer();
+                    return;
+                }
+            };
+        }
+    }
+    unsafe {
+        let () = msg_send![*view, setNeedsDisplay: YES];
+    }
+}
+
+impl Inner {
+    fn paint_or_defer(&mut self) {
+        let fps = self.config.max_fps;
+        let draw = self.repaint.draw(Instant::now(), fps);
+        if draw == Draw::Paint {
+            self.events.dispatch(WindowEvent::NeedRepaint);
+            return;
+        }
+
+        if let Draw::Wait(deadline) = draw {
+            let window_id = self.window_id;
+            promise::spawn::spawn_into_main_thread(async move {
+                async_io::Timer::at(deadline).await;
+                request_display(window_id, Some(deadline));
+            })
+            .detach();
+        }
+    }
+}
+
 struct Inner {
     events: WindowEventSender,
     view_id: Option<WeakPtr>,
     window: Option<WeakPtr>,
     screen_changed: bool,
-    paint_throttled: bool,
+    repaint: Repaint,
     window_id: usize,
-    invalidated: bool,
     gl_context_pair: Option<GlContextPair>,
     text_cursor_position: Rect,
     tracking_rect_tag: NSInteger,
@@ -3092,7 +3222,13 @@ impl WindowView {
 
     extern "C" fn draw_rect(view: &mut Object, sel: Sel, _dirty_rect: NSRect) {
         if let Some(this) = Self::get_this(view) {
-            let mut inner = this.inner.borrow_mut();
+            let Ok(mut inner) = this.inner.try_borrow_mut() else {
+                // Metal presentation can trigger a nested AppKit draw.
+                unsafe {
+                    let () = msg_send![&*view, setNeedsDisplay: YES];
+                }
+                return;
+            };
 
             if inner.screen_changed {
                 // If the screen resolution changed (which can also
@@ -3106,33 +3242,7 @@ impl WindowView {
                 return;
             }
 
-            if inner.paint_throttled {
-                inner.invalidated = true;
-            } else {
-                inner.events.dispatch(WindowEvent::NeedRepaint);
-                inner.invalidated = false;
-                inner.paint_throttled = true;
-
-                let window_id = inner.window_id;
-                let max_fps = inner.config.max_fps;
-                promise::spawn::spawn(async move {
-                    async_io::Timer::after(std::time::Duration::from_millis(1000 / max_fps as u64))
-                        .await;
-                    Connection::with_window_inner(window_id, move |inner| {
-                        if let Some(window_view) = WindowView::get_this(unsafe { &**inner.view }) {
-                            let mut state = window_view.inner.borrow_mut();
-                            state.paint_throttled = false;
-                            if state.invalidated {
-                                unsafe {
-                                    let () = msg_send![*inner.view, setNeedsDisplay: YES];
-                                }
-                            }
-                        }
-                        Ok(())
-                    });
-                })
-                .detach();
-            }
+            inner.paint_or_defer();
         }
     }
 
@@ -3482,5 +3592,58 @@ impl WindowView {
         }
 
         cls.register()
+    }
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::{Draw, Duration, Instant, Repaint};
+
+    #[test]
+    fn idle_and_slow_paints_need_no_timer() {
+        let mut state = Repaint::default();
+        let start = Instant::now();
+        assert_eq!(state.draw(start, 60), Draw::Paint);
+        assert_eq!(state.wake, None);
+        assert_eq!(
+            state.draw(start + Duration::from_millis(20), 60),
+            Draw::Paint
+        );
+        assert_eq!(state.wake, None);
+    }
+
+    #[test]
+    fn burst_waits_once_until_deadline_from_start() {
+        let mut state = Repaint::default();
+        let start = Instant::now();
+        let deadline = start + Duration::from_nanos(16_666_667);
+        assert_eq!(state.draw(start, 60), Draw::Paint);
+        state.pane_output = true;
+        assert_eq!(
+            state.draw(start + Duration::from_millis(5), 60),
+            Draw::Wait(deadline)
+        );
+        assert_eq!(
+            state.draw(start + Duration::from_millis(16), 60),
+            Draw::Coalesced
+        );
+        assert!(state.resume(deadline));
+        assert!(state.pane_output);
+        assert_eq!(state.draw(deadline, 60), Draw::Paint);
+        assert!(!state.pane_output);
+    }
+
+    #[test]
+    fn late_wake_cannot_consume_next_frame() {
+        let mut state = Repaint::default();
+        let start = Instant::now();
+        let next = start + Duration::from_millis(10);
+        assert_eq!(state.draw(start, 100), Draw::Paint);
+        assert_eq!(state.draw(start, 100), Draw::Wait(next));
+        assert_eq!(state.draw(next, 100), Draw::Paint);
+        let later = next + Duration::from_millis(10);
+        assert_eq!(state.draw(next, 100), Draw::Wait(later));
+        assert!(!state.resume(next));
+        assert!(state.resume(later));
     }
 }

@@ -828,6 +828,12 @@ impl TermWindow {
             Some(&config),
             Rc::clone(&fontconfig),
             move |event, window| {
+                #[cfg(target_os = "macos")]
+                if matches!(&event, WindowEvent::NeedRepaint) && tw_event.try_borrow_mut().is_err()
+                {
+                    window.invalidate();
+                    return;
+                }
                 let mut tw = tw_event.borrow_mut();
                 if let Err(err) = tw.dispatch_window_event(event, window) {
                     log::error!("dispatch_window_event: {:#}", err);
@@ -1227,7 +1233,7 @@ impl TermWindow {
                     // ensure that we invalidate that as part of
                     // this overall invalidation for the palette
                     self.dispatch_notif(TermWindowNotif::InvalidateShapeCache, window)?;
-                    self.mux_pane_output_event(pane_id);
+                    self.mux_pane_output_event(pane_id, false);
                 }
                 MuxNotification::Alert {
                     alert: Alert::Bell,
@@ -1287,7 +1293,7 @@ impl TermWindow {
                     }
                 }
                 MuxNotification::PaneOutput(pane_id) => {
-                    self.mux_pane_output_event(pane_id);
+                    self.mux_pane_output_event(pane_id, true);
                 }
                 MuxNotification::WindowInvalidated(_) => {
                     window.invalidate();
@@ -1436,10 +1442,22 @@ impl TermWindow {
         tab.contains_pane(pane_id)
     }
 
-    fn mux_pane_output_event(&mut self, pane_id: PaneId) {
+    fn mux_pane_output_event(&mut self, pane_id: PaneId, _pane_output: bool) {
         metrics::histogram!("mux.pane_output_event.rate").record(1.);
         if self.is_pane_visible(pane_id) {
             if let Some(ref win) = self.window {
+                #[cfg(target_os = "macos")]
+                if _pane_output && self.resizes_pending == 0 {
+                    let metal = self
+                        .webgpu
+                        .as_ref()
+                        .is_some_and(|gpu| gpu.adapter_info.backend == wgpu::Backend::Metal);
+                    if self.gl.is_some() || metal {
+                        // Queue on the main thread: this notification still borrows TermWindow.
+                        win.invalidate_pane_output();
+                        return;
+                    }
+                }
                 win.invalidate();
             }
         }
