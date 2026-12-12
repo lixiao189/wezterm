@@ -414,7 +414,8 @@ pub struct Config {
     /// How many ms to delay after reading a chunk of output
     /// in order to try to coalesce fragmented writes into
     /// a single bigger chunk of output and reduce the chances
-    /// observing "screen tearing" with un-synchronized output
+    /// observing "screen tearing" with un-synchronized output.
+    /// Short runs of text and backspaces skip this wait for faster typing feedback.
     #[dynamic(default = "default_mux_output_parser_coalesce_delay_ms")]
     pub mux_output_parser_coalesce_delay_ms: u64,
 
