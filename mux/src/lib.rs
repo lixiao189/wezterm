@@ -27,7 +27,7 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use termwiz::escape::csi::{DecPrivateMode, DecPrivateModeCode, Device, Mode};
-use termwiz::escape::{Action, ControlCode, CSI};
+use termwiz::escape::{Action, CSI};
 use thiserror::*;
 use wezterm_term::{Clipboard, ClipboardSelection, DownloadHandler, TerminalSize};
 #[cfg(windows)]
@@ -137,51 +137,6 @@ fn send_actions_to_mux(pane: &Weak<dyn Pane>, dead: &Arc<AtomicBool>, actions: V
     histogram!("send_actions_to_mux.rate").record(1.);
 }
 
-// A short run of text, possibly with backspaces to redraw the end of
-// the line, is a common shell echo. Drain already queued output without
-// waiting for another write. Keep the normal delay for larger updates
-// and control sequences that may be part of a fragmented TUI redraw.
-fn output_poll_delay(actions: &[Action], size: usize, remaining: Duration) -> Duration {
-    const MAX_ECHO_BYTES: usize = 16;
-    if size <= MAX_ECHO_BYTES
-        && actions.iter().all(|action| {
-            matches!(
-                action,
-                Action::Print(_) | Action::PrintString(_) | Action::Control(ControlCode::Backspace)
-            )
-        })
-    {
-        Duration::ZERO
-    } else {
-        remaining
-    }
-}
-
-#[cfg(test)]
-mod output_tests {
-    use super::*;
-
-    fn delay_for(data: &[u8]) -> Duration {
-        let mut actions = vec![];
-        termwiz::escape::parser::Parser::new().parse(data, |action| action.append_to(&mut actions));
-        output_poll_delay(&actions, data.len(), Duration::from_millis(7))
-    }
-
-    #[test]
-    fn short_echo_polls_without_waiting() {
-        for echo in ["a", "你好", "e\u{301}", "\x08 \x08", "\x08\x08  \x08\x08"] {
-            assert_eq!(delay_for(echo.as_bytes()), Duration::ZERO);
-        }
-    }
-
-    #[test]
-    fn other_output_keeps_remaining_delay() {
-        for output in ["a\r\n", "\x1b[2J", "\x1b[31mx", "abcdefghijklmnopq"] {
-            assert_eq!(delay_for(output.as_bytes()), Duration::from_millis(7));
-        }
-    }
-}
-
 /// This is the parsing loop for the given pane.
 /// It reads all data sent to `rx` (from pane PTY) and handles all terminal events for this pane.
 fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: FileDescriptor) {
@@ -253,14 +208,13 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
                             }
                             Some(target) => target.checked_duration_since(Instant::now()),
                         };
-                        if let Some(remaining) = poll_delay {
-                            let timeout = output_poll_delay(&actions, action_size, remaining);
+                        if poll_delay.is_some() {
                             let mut pfd = [pollfd {
                                 fd: rx.as_socket_descriptor(),
                                 events: POLLIN,
                                 revents: 0,
                             }];
-                            if let Ok(1) = poll(&mut pfd, Some(timeout)) {
+                            if let Ok(1) = poll(&mut pfd, poll_delay) {
                                 // We can read now without blocking, so accumulate
                                 // more data into actions
                                 continue;

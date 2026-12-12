@@ -445,11 +445,7 @@ impl SessionInner {
     }
 
     fn request_loop(&mut self, sess: &mut SessionWrap) -> anyhow::Result<()> {
-        // A read on one stream can buffer data for another stream inside
-        // the SSH library without leaving the transport socket readable.
-        // Retry promptly after activity, then back off while idle.
-        const ACTIVE_DELAY: Duration = Duration::from_millis(2);
-        let mut sleep_delay = ACTIVE_DELAY;
+        let mut sleep_delay = Duration::from_millis(100);
 
         loop {
             self.do_keepalive(sess)?;
@@ -499,11 +495,11 @@ impl SessionInner {
             }
 
             poll(&mut poll_array, Some(sleep_delay)).context("poll")?;
-            sleep_delay = (sleep_delay * 2).min(Duration::from_secs(10));
+            sleep_delay += sleep_delay;
 
             for (idx, poll) in poll_array.iter().enumerate() {
                 if poll.revents != 0 {
-                    sleep_delay = ACTIVE_DELAY;
+                    sleep_delay = Duration::from_millis(100);
                 }
                 if idx == 0 || idx == 1 {
                     // Dealt with at the top of the loop
@@ -581,7 +577,6 @@ impl SessionInner {
                 }
             }
 
-            let mut output_failed = false;
             for (idx, out) in chan
                 .descriptors
                 .get_mut(1..)
@@ -607,7 +602,6 @@ impl SessionInner {
                                 idx,
                                 err
                             );
-                            output_failed |= err.kind() != std::io::ErrorKind::UnexpectedEof;
                             out.fd.take();
                         } else {
                             log::trace!(
@@ -620,13 +614,6 @@ impl SessionInner {
                         }
                     }
                 }
-            }
-
-            // A transport failure can leave stdin open indefinitely, with
-            // no exit status forthcoming and EOF continuously readable.
-            // Keep normal EOF separate: the remote exit status can follow it.
-            if output_failed && chan.descriptors[1..].iter().all(|out| out.fd.is_none()) {
-                chan.descriptors[0].fd.take();
             }
 
             if chan
