@@ -120,3 +120,65 @@ where
         last_line - first_line,
     )
 }
+
+impl RasterizedGlyph {
+    pub(crate) fn apply_gamma(&mut self) {
+        use std::sync::LazyLock;
+        use wezterm_color_types::LinearRgba;
+
+        if self.has_color {
+            return;
+        }
+
+        // Alpha stores linear coverage. OpenGL subpixel rendering also
+        // reads per-channel coverage encoded as sRGB.
+        const GAMMA: f32 = 1.2;
+        static ALPHA: LazyLock<[u8; 256]> = LazyLock::new(|| {
+            std::array::from_fn(|i| ((i as f32 / 255.0).powf(1.0 / GAMMA) * 255.0).round() as u8)
+        });
+        static RGB: LazyLock<[u8; 256]> = LazyLock::new(|| {
+            std::array::from_fn(|i| {
+                let coverage = LinearRgba::with_srgba(i as u8, 0, 0, 255).0;
+                LinearRgba(coverage.powf(1.0 / GAMMA), 0.0, 0.0, 1.0)
+                    .srgba_pixel()
+                    .as_rgba()
+                    .0
+            })
+        });
+
+        let (rgb, alpha) = (&*RGB, &*ALPHA);
+        for pixel in self.data.chunks_exact_mut(4) {
+            for channel in &mut pixel[..3] {
+                *channel = rgb[*channel as usize];
+            }
+            pixel[3] = alpha[pixel[3] as usize];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamma_adjusts_only_monochrome_coverage() {
+        let mut glyph = RasterizedGlyph {
+            data: vec![0, 137, 255, 64, 0, 0, 0, 0, 255, 255, 255, 255],
+            width: 3,
+            height: 1,
+            bearing_x: PixelLength::new(0.0),
+            bearing_y: PixelLength::new(0.0),
+            has_color: true,
+            is_scaled: true,
+        };
+        let original = glyph.data.clone();
+        glyph.apply_gamma();
+        assert_eq!(glyph.data, original);
+        glyph.has_color = false;
+        glyph.apply_gamma();
+        assert_eq!(
+            glyph.data,
+            [0, 152, 255, 81, 0, 0, 0, 0, 255, 255, 255, 255]
+        );
+    }
+}

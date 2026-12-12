@@ -268,7 +268,7 @@ impl LoadedFont {
         fallback: FallbackIdx,
     ) -> anyhow::Result<RasterizedGlyph> {
         let mut rasterizers = self.rasterizers.borrow_mut();
-        if let Some(raster) = rasterizers.get(&fallback) {
+        let mut glyph = if let Some(raster) = rasterizers.get(&fallback) {
             raster.rasterize_glyph(glyph_pos, self.font_size, self.dpi)
         } else {
             let raster_selection = self
@@ -285,7 +285,9 @@ impl LoadedFont {
             let result = raster.rasterize_glyph(glyph_pos, self.font_size, self.dpi);
             rasterizers.insert(fallback, raster);
             result
-        }
+        }?;
+        glyph.apply_gamma();
+        Ok(glyph)
     }
 
     pub fn clone_handles(&self) -> Vec<ParsedFont> {
